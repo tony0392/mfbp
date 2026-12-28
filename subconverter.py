@@ -424,10 +424,24 @@ def _gen_base64_config(base64_path, name_to_node_map, base64=None, base64_paths=
         base64s = [base64]
     lines = []
     for base64 in base64s:
-        if not re_non_empty_base64.fullmatch(base64):
-            raise Exception('_gen_base64_config: ' + (f'no base64: {base64}' if base64 else 'no content'))
+        if not base64:
+            continue
+        if not re_non_empty_base64.fullmatch(base64.strip()):
+            # maybe it's a raw uri list
+            if b'://' in base64:
+                for line in base64.splitlines():
+                    line = line.strip()
+                    if line and get_name(line) in name_to_node_map:
+                        lines.append(line)
+                continue
+            raise Exception('_gen_base64_config: no base64')
         for line in b64decode(base64).splitlines():
             if get_name(line) in name_to_node_map:
                 lines.append(line)
-    write(base64_path, b64encode(b'\n'.join(lines) + b'\n'))
+    if lines:
+        write(base64_path, b64encode(b'\n'.join(lines) + b'\n'))
+    else:
+        # no usable base64 content; keep existing file if any, else write empty placeholder
+        if not os.path.exists(base64_path):
+            write(base64_path, b'')
     return len(lines)
