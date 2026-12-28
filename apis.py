@@ -38,12 +38,12 @@ re_mailcx_domains = re.compile(r'mailHosts:(\[.*?\])')
 re_option_domain = re.compile(r'<option[^>]+value="@?((?:(?:[\da-z]+-)*[\da-z]+\.)+[a-z]+)"', re.I)
 
 re_sspanel_invitation_num = re.compile(r'剩\D*(\d+)')
-re_sspanel_initial_money = re.compile(r'得\s*(\d+(?:\.\d+)?)\s*�?)
+re_sspanel_initial_money = re.compile(r'得\s*(\d+(?:\.\d+)?)\s*元')
 re_sspanel_sub_url = re.compile(r'https?:')
 re_sspanel_expire = re.compile(r'等\D*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})')
 re_sspanel_traffic_today = re.compile(r'日已用\D*?([-+]?\d+(?:\.\d+)?[BKMGTPE]?)', re.I)
 re_sspanel_traffic_past = re.compile(r'去已用\D*?([-+]?\d+(?:\.\d+)?[BKMGTPE]?)', re.I)
-re_sspanel_traffic_remain = re.compile(r'�?流量\D*?([-+]?\d+(?:\.\d+)?[BKMGTPE]?)', re.I)
+re_sspanel_traffic_remain = re.compile(r'剩.流量\D*?([-+]?\d+(?:\.\d+)?[BKMGTPE]?)', re.I)
 re_sspanel_balance = re.compile(r'(?:余|¥)\D*(\d+(?:\.\d+)?)')
 re_sspanel_tab_shop_id = re.compile(r'tab-shop-(\d+)')
 re_sspanel_plan_num = re.compile(r'plan_\d+')
@@ -197,7 +197,7 @@ class Session(requests.Session):
                 if res.is_redirect:
                     i += 1
                     if i > self.max_redirects:
-                        raise requests.TooManyRedirects(f'重定向次数超�?{self.max_redirects} �?)
+                        raise requests.TooManyRedirects(f'重定向次数超过 {self.max_redirects} 次')
                     new_url = urljoin(url, res.headers['Location'])
                     if url == new_url:
                         if no & REDIRECT_TO_GET:
@@ -266,7 +266,7 @@ class Session(requests.Session):
     #     return self.chrome
 
     def get_ip_info(self):
-        """return (ip, 位置, 运营�?"""
+        """return (ip, 位置, 运营商)"""
         addr = self.get(f'https://ip125.com/api/{self.get("https://ident.me").text}?lang=zh-CN').json()
         return (
             addr['query'],
@@ -502,7 +502,7 @@ class SSPanelSession(_ROSession):
         else:
             m = re_var_sub_token.search(r.text)
             if not m:
-                raise Exception('未找到订阅链�?)
+                raise Exception('未找到订阅链接')
             sub_url = m[1]
         return sub_url
 
@@ -580,7 +580,7 @@ class SSPanelSession(_ROSession):
                 else:
                     m_id = re_sspanel_plan_id.search(onclick)
                     if not m_id:
-                        raise Exception('未找�?plan_num/plan_id')
+                        raise Exception('未找到 plan_num/plan_id')
                     duration = int(get(re_sspanel_duration.search(
                         tag.find(class_='pricing-padding').text), 1, default=999))
                     up(int(m_id[1]), price, traffic, duration)
@@ -628,7 +628,7 @@ class SSPanelSession(_ROSession):
         m = re_sspanel_balance.search(self.get('user/code').bs().text)
         if m:
             return float(m[1])
-        raise Exception('未找到余�?)
+        raise Exception('未找到余额')
 
 
 class HkspeedupSession(_ROSession):
@@ -748,7 +748,7 @@ def guess_panel(host):
                 info['type'] = 'sspanel'
                 title = r.bs().title
                 if title and title.text:
-                    info['name'] = title.text.split(' �?')[-1].strip()
+                    info['name'] = title.text.split(' — ')[-1].strip()
             elif 300 <= r.status_code < 400:
                 r = session.head('user/login')
                 if r.ok:
@@ -756,7 +756,7 @@ def guess_panel(host):
                     r = session.get('404')
                     title = r.bs().title if r.ok else None
                     if title and title.text:
-                        info['name'] = title.text.split(' �?')[-1].strip()
+                        info['name'] = title.text.split(' — ')[-1].strip()
                     info['auth_path'] = 'user'
         if 'api_host' not in info and session.redirect_origin:
             info['api_host'] = session.host
