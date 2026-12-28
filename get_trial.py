@@ -17,7 +17,7 @@ def get_sub(session: PanelSession, opt: dict, cache: dict[str, list[str]]):
     suffix = ' - ' + g0(cache, 'name')
     #suffix = ' - ' + opt['name']
     if 'speed_limit' in opt:
-        suffix += ' ⚠️限速 ' + opt['speed_limit']
+        suffix += ' ⚠️限�?' + opt['speed_limit']
     try:
         info, *rest = get(url, suffix)
     except Exception:
@@ -40,7 +40,7 @@ def should_turn(session: PanelSession, opt: dict, cache: dict[str, list[str]]):
         info, *rest = get_sub(session, opt, cache)
     except Exception as e:
         msg = str(e)
-        if '邮箱' in msg and ('不存在' in msg or '禁' in msg or '黑' in msg):
+        if '邮箱' in msg and ('不存�? in msg or '�? in msg or '�? in msg):
             if (d := cache['email'][0].split('@')[1]) not in ('gmail.com', 'qq.com', g0(cache, 'email_domain')):
                 cache['banned_domains'].append(d)
             return 2,
@@ -72,14 +72,14 @@ def _get_email_and_email_code(kwargs, session: PanelSession, opt: dict, cache: d
             session.send_email_code(email)
         except Exception as e:
             msg = str(e)
-            if '禁' in msg or '黑' in msg:
+            if '�? in msg or '�? in msg:
                 cache['banned_domains'].append(email.split('@')[1])
                 continue
             raise Exception(f'发送邮箱验证码失败({email}): {e}')
         email_code = tm.get_email_code(g0(cache, 'name'))
         if not email_code:
             cache['banned_domains'].append(email.split('@')[1])
-            raise Exception(f'获取邮箱验证码超时({email})')
+            raise Exception(f'获取邮箱验证码超�?{email})')
         kwargs['email_code'] = email_code
         return email
 
@@ -103,7 +103,7 @@ def register(session: PanelSession, opt: dict, cache: dict[str, list[str]], log:
                     except Exception as e:
                         if g0(cache, 'auto_invite') == 'T':
                             log.append(f'{session.host}({email}): {e}')
-                        if '邀请' in str(e):
+                        if '邀�? in str(e):
                             cache['auto_invite'] = 'F'
                         return False
                     if 'auto_invite' not in cache:
@@ -150,9 +150,9 @@ def register(session: PanelSession, opt: dict, cache: dict[str, list[str]], log:
             if email.split('@')[1] != 'gmail.com':
                 break
             email = kwargs['email'] = f'{rand_id()}@qq.com'
-        elif '验证码' in msg:
+        elif '验证�? in msg:
             email = _get_email_and_email_code(kwargs, session, opt, cache)
-        elif '联' in msg:
+        elif '�? in msg:
             kwargs['im_type'] = True
         elif (
             '邀请人' in msg
@@ -204,7 +204,7 @@ def try_buy(session: PanelSession, opt: dict, cache: dict[str, list[str]], log: 
                 del cache['buy']
                 cache.pop('auto_invite', None)
                 cache.pop('invite_code', None)
-                log.append(f'上次购买成功但这次购买失败({session.host}): {e}')
+                log.append(f'上次购买成功但这次购买失�?{session.host}): {e}')
         plan = session.buy()
         cache['buy'] = plan or 'pass'
         return plan
@@ -250,19 +250,19 @@ def do_turn(session: PanelSession, opt: dict, cache: dict[str, list[str]], log: 
     try_checkin(session, opt, cache, log)
     cache['sub_url'] = [session.get_sub_url(**opt)]
     cache['time'] = [timestamp2str(time())]
-    log.append(f'{"更新订阅链接(新注册)" if is_new_reg else "续费续签"}({session.host}) {cache["sub_url"][0]}')
+    log.append(f'{"更新订阅链接(新注�?" if is_new_reg else "续费续签"}({session.host}) {cache["sub_url"][0]}')
 
 
 def try_turn(session: PanelSession, opt: dict, cache: dict[str, list[str]], log: list):
-    cache.pop('更新旧订阅失败', None)
+    cache.pop('更新旧订阅失�?, None)
     cache.pop('更新订阅链接/续费续签失败', None)
     cache.pop('获取订阅失败', None)
 
     try:
         turn, *sub = should_turn(session, opt, cache)
     except Exception as e:
-        cache['更新旧订阅失败'] = [e]
-        log.append(f'更新旧订阅失败({session.host})({cache["sub_url"][0]}): {e}')
+        cache['更新旧订阅失�?] = [e]
+        log.append(f'更新旧订阅失�?{session.host})({cache["sub_url"][0]}): {e}')
         return None
 
     if turn:
@@ -277,13 +277,15 @@ def try_turn(session: PanelSession, opt: dict, cache: dict[str, list[str]], log:
         except Exception as e:
             cache['获取订阅失败'] = [e]
             log.append(f'获取订阅失败({session.host})({cache["sub_url"][0]}): {e}')
+            sub = None
 
     return sub
 
 
 def cache_sub_info(info, opt: dict, cache: dict[str, list[str]]):
     if not info:
-        raise Exception('no sub info')
+        cache.pop('sub_info', None)
+        return
     used = float(info["upload"]) + float(info["download"])
     total = float(info["total"])
     rest = '(剩余 ' + size2str(total - used)
@@ -320,7 +322,7 @@ def save_sub(info, base64, clash, base64_url, clash_url, host, opt: dict, cache:
     try:
         node_n = save_sub_base64_and_clash(base64, clash, host, opt)
         if (d := node_n - int(g0(cache, 'node_n', 0))) != 0:
-            log.append(f'{host} 节点数 {"+" if d > 0 else ""}{d} ({node_n})')
+            log.append(f'{host} 节点�?{"+" if d > 0 else ""}{d} ({node_n})')
         cache['node_n'] = node_n
     except Exception as e:
         cache['保存base64/clash订阅失败'] = [e]

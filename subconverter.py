@@ -137,36 +137,89 @@ def _remove_redundant_rules(rules):
 
 def _get_info(r: Response):
     info = r.headers.get('subscription-userinfo')
-    return dict(kv.split('=') for kv in info.split('; ')) if info else None
+    if not info:
+        return None
+    try:
+        return dict(kv.split('=') for kv in info.split('; ') if '=' in kv)
+    except Exception:
+        return None
+
+
+def _looks_like_subscription(content: bytes) -> bool:
+    if not content:
+        return False
+    s = content.strip()
+    if re_non_empty_base64.fullmatch(s):
+        return True
+    head = s[:4096].lstrip()
+    return (head.startswith(b'proxies:')
+            or head.startswith(b'proxy-groups:')
+            or b'\nproxies:' in s[:8192]
+            or any(head.lower().startswith(p) for p in (b'vmess://', b'vless://', b'trojan://', b'ss://', b'ssr://', b'hysteria', b'tuic://', b'hy2://')))
 
 
 def get(url: str, suffix=None):
     session = Session(user_agent='ClashforWindows')
+    orig_url = url
     _url = '|'.join(f'{part}#{time()}' for part in url.split('|'))
-    params = f"config={_sc_config_url()}&url={quote(_url)}"
-    if suffix:
-        params += '&rename=' + quote(f'$@{suffix}')
-    clash_url = f'sub?target=clash&udp=true&scv=true&expand=false&classic=true&{params}'
-    base64_url = f'sub?target=mixed&{params}'
+    clash = b''
+    base64 = b''
+    clash_url = url
+    base64_url = url
 
-    res = _get_by_any(session, clash_url, retry_400=1)
-    if not res.ok:
-        _url = url.split('|')[0]
-        _res = session.get(_url)
-        if not _res.ok:
-            raise Exception(f'({_url}): {_res}')
-        if not (re_non_empty_base64.fullmatch(_res.content) or b'proxies:' in _res.content):
-            return _get_info(_res), b'', b'', _url, _url
-        res = _get_by_any(session, clash_url)
+    # 1) try subconverters
+    try:
+        params = f"config={_sc_config_url()}&url={quote(_url)}"
+        if suffix:
+            params += '&rename=' + quote(f'$@{suffix}')
+        clash_url_req = f'sub?target=clash&udp=true&scv=true&expand=false&classic=true&{params}'
+        base64_url_req = f'sub?target=mixed&{params}'
 
-    clash = res.content
-    clash_url = urljoin(session.base, clash_url)
+        res = _get_by_any(session, clash_url_req, retry_400=1)
+        if res and res.ok and (b'proxies:' in res.content or re_non_empty_base64.fullmatch(res.content.strip())):
+            clash = res.content
+            clash_url = urljoin(session.base, clash_url_req)
+            res2 = _get_by_any(session, base64_url_req)
+            if res2 and res2.ok and res2.content.strip():
+                base64 = res2.content
+                base64_url = urljoin(session.base, base64_url_req)
+            return _get_info(res2 or res), base64, clash, base64_url, clash_url
+    except Exception:
+        pass
 
-    res = _get_by_any(session, base64_url)
-    base64 = res.content
-    base64_url = urljoin(session.base, base64_url)
+    # 2) fallback: fetch original subscription directly
+    direct_url = orig_url.split('|')[0]
+    _res = session.get(direct_url)
+    if not _res.ok:
+        raise Exception(f'({direct_url}): {_res}')
+    content = _res.content.strip()
+    if not _looks_like_subscription(content):
+        return _get_info(_res), b'', b'', direct_url, direct_url
 
-    return _get_info(res), base64, clash, base64_url, clash_url
+    info = _get_info(_res)
+    is_clash = content.startswith(b'proxies:') or content.startswith(b'proxy-groups:') or b'\nproxies:' in content[:8192]
+    if is_clash:
+        clash = content
+        try:
+            b64_req = f"sub?target=mixed&url={quote(direct_url)}"
+            r2 = _get_by_any(session, b64_req)
+            if r2 and r2.ok and re_non_empty_base64.fullmatch(r2.content.strip()):
+                base64 = r2.content
+                base64_url = urljoin(session.base, b64_req)
+        except Exception:
+            pass
+        return info, base64, clash, base64_url, direct_url
+    else:
+        base64 = content if re_non_empty_base64.fullmatch(content) else b64encode(content + b'\n')
+        try:
+            clash_req = f"sub?target=clash&udp=true&scv=true&expand=false&classic=true&url={quote(direct_url)}"
+            r2 = _get_by_any(session, clash_req)
+            if r2 and r2.ok and b'proxies:' in r2.content:
+                clash = r2.content
+                clash_url = urljoin(session.base, clash_req)
+        except Exception:
+            pass
+        return info, base64, clash, base64_url, direct_url
 
 
 def _parse_node_groups(y: YAML, clash, exclude: re.Pattern = None):
