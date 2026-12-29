@@ -154,6 +154,21 @@ class Session(requests.Session):
         else:
             return None
 
+    def ajax_headers(self, ref_path='/'):
+        origin = self.origin
+        return {
+            'X-Requested-With': 'XMLHttpRequest',
+            'Accept': 'application/json, text/javascript, */*; q=0.01',
+            **({'Referer': urljoin(origin, ref_path), 'Origin': origin} if origin else {}),
+        }
+
+    def warm_up(self, path):
+        # load the registration page first so cookies/CSRF/session are present
+        try:
+            self.get(path, timeout=20)
+        except Exception:
+            pass
+
     def close(self):
         super().close()
         # if hasattr(self, 'chrome'):
@@ -343,9 +358,10 @@ class V2BoardSession(_ROSession):
         self.__set_auth(email, res)
 
     def send_email_code(self, email):
+        self.warm_up('/register')
         res = self.post('api/v1/passport/comm/sendEmailVerify', {
             'email': email
-        }, timeout=60).json()
+        }, headers=self.ajax_headers('/register'), timeout=60).json()
         self.raise_for_fail(res)
 
     def buy(self, data=None):
@@ -461,9 +477,10 @@ class SSPanelSession(_ROSession):
         self.email = email
 
     def send_email_code(self, email):
+        self.warm_up(f'/{self.auth_path}/register')
         res = self.post(f'{self.auth_path}/send', {
             'email': email
-        }, timeout=60).json()
+        }, headers=self.ajax_headers(f'/{self.auth_path}/register'), timeout=60).json()
         self.raise_for_fail(res)
 
     def buy(self, data=None):
@@ -674,9 +691,10 @@ class HkspeedupSession(_ROSession):
         self.email = email
 
     def send_email_code(self, email):
+        self.warm_up('/register')
         res = self.post('user/sendAuthCode', json={
             'email': email
-        }, timeout=60).json()
+        }, headers=self.ajax_headers('/register'), timeout=60).json()
         self.raise_for_fail(res)
 
     def checkin(self):
@@ -951,10 +969,17 @@ class Rootsh(TempEmailSession):
     def set_email_address(self, address: str):
         if 'mail' not in self.cookies:
             self.get()
-        r = self.post('applymail', {'mail': address})
-        if not r.ok or r.json()['success'] != 'true':
+        for attempt in range(3):
+            r = self.post('applymail', {'mail': address})
+            if r.ok and r.json().get('success') == 'true':
+                self.address = address
+                return
+            msg = str(r)
+            if '频繁' in msg or '2秒' in msg or '稍后' in msg:
+                sleep(2.5 * (attempt + 1))
+                continue
             raise Exception(f'设置 {self.host} 账户失败: {r}')
-        self.address = address
+        raise Exception(f'设置 {self.host} 账户失败: {r}')
 
     def get_messages(self) -> list[str]:
         r = self.post('getmail', {'mail': self.address})
@@ -1013,21 +1038,37 @@ class TempEmail:
         self.__lock = RLock()
         self.__queues: list[tuple[str, Queue, float]] = []
         self.__banned = set(banned_domains or [])
+        self.__failed_domains = set()
 
     @property
     @cached
     def email(self) -> str:
         id = rand_id()
         domain_len_limit = 31 - len(id)
-        domain = choice([
-            d for d in temp_email_domain_to_session_type()
-            if len(d) <= domain_len_limit and d not in self.__banned
-        ])
-        address = f'{id}@{domain}'
-        self.__session = temp_email_domain_to_session_type(domain)()
-        self.__session.set_email_address(address)
-        del self.__banned
-        return address
+        domain_map = temp_email_domain_to_session_type()
+        last_err = None
+        for _ in range(8):
+            domains = [
+                d for d in domain_map
+                if len(d) <= domain_len_limit and d not in self.__banned and d not in self.__failed_domains
+            ]
+            if not domains:
+                break
+            domain = choice(domains)
+            address = f'{id}@{domain}'
+            try:
+                session = domain_map[domain]()
+                session.set_email_address(address)
+            except Exception as e:
+                last_err = e
+                print(f'TempEmail.email: {domain} 创建失败: {e}')
+                self.__failed_domains.add(domain)
+                sleep(1)
+                continue
+            self.__session = session
+            del self.__banned
+            return address
+        raise Exception(f'无可用临时邮箱域名: {last_err}')
 
     def get_email_code(self, keyword, timeout=60) -> str | None:
         queue = Queue(1)

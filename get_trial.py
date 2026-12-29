@@ -1,8 +1,9 @@
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from random import choice, randint
-from time import time
+from time import sleep, time
 from urllib.parse import urlsplit, urlunsplit
 
 from apis import PanelSession, TempEmail, guess_panel, panel_class_map
@@ -61,27 +62,48 @@ def _register(session: PanelSession, email, *args, **kwargs):
         raise Exception(f'注册失败({email}): {e}')
 
 
+re_email_domain_banned = re.compile(
+    r'禁|黑|不支持|不允许|屏蔽|banned|blocked|disposable|not support|reject', re.I)
+re_email_code_blocked = re.compile(
+    r'post请求|验证码没有发出|验证码有误|频繁|刷新页面|稍后再试|too many|rate limit|captcha|429|403|502|503', re.I)
+
+
 def _get_email_and_email_code(kwargs, session: PanelSession, opt: dict, cache: dict[str, list[str]]):
-    while True:
-        tm = TempEmail(banned_domains=cache.get('banned_domains'))
+    last_err = None
+    blocked_retries = 0
+    for _ in range(8):
         try:
+            tm = TempEmail(banned_domains=cache.get('banned_domains'))
             email = kwargs['email'] = tm.email
         except Exception as e:
-            raise Exception(f'获取邮箱失败: {e}')
+            last_err = f'获取邮箱失败: {e}'
+            sleep(2)
+            continue
         try:
             session.send_email_code(email)
         except Exception as e:
             msg = str(e)
-            if '禁' in msg or '黑' in msg:
+            if re_email_domain_banned.search(msg):
                 cache['banned_domains'].append(email.split('@')[1])
                 continue
-            raise Exception(f'发送邮箱验证码失败({email}): {e}')
+            last_err = f'发送邮箱验证码失败({email}): {e}'
+            if re_email_code_blocked.search(msg) and blocked_retries < 3:
+                blocked_retries += 1
+                sleep(1)
+                continue
+            raise Exception(last_err)
         email_code = tm.get_email_code(g0(cache, 'name'))
         if not email_code:
             cache['banned_domains'].append(email.split('@')[1])
-            raise Exception(f'获取邮箱验证码超时({email})')
+            last_err = f'获取邮箱验证码超时({email})'
+            if blocked_retries < 3:
+                blocked_retries += 1
+                sleep(1)
+                continue
+            raise Exception(last_err)
         kwargs['email_code'] = email_code
         return email
+    raise Exception(last_err or '获取邮箱验证码失败')
 
 
 def register(session: PanelSession, opt: dict, cache: dict[str, list[str]], log: list) -> bool:
