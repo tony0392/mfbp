@@ -1,6 +1,7 @@
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from html import unescape
 from queue import Queue
 from random import choice
 from threading import RLock, Thread
@@ -30,7 +31,23 @@ re_scheme = re.compile(r'^(?:([a-z]*):)?[\\/]*', re.I)
 
 re_checked_in = re.compile(r'(?:已经?|重复)签到')
 re_var_sub_token = re.compile(r'var sub_token = "(.+?)"')
-re_email_code = re.compile(r'(?:码|碼|証|code).*?(?<![\da-z])([\da-z]{6})(?![\da-z])', re.I | re.S)
+re_email_code = re.compile(
+    r'(?:验证码|驗證碼|校验码|code|verification|otp|passcode).{0,80}?'
+    r'(?<![\da-z])([\da-z]{6})(?![\da-z])', re.I | re.S)
+re_loose_email_code = re.compile(r'(?<![\da-z])(\d{6})(?![\da-z])')
+re_generic_email_subject = re.compile(r'验证码|驗證碼|校验码|verification|passcode|\botp\b|\bcode\b', re.I)
+re_warmup_blocked = re.compile(
+    r'cf-browser-verification|Just a moment|Checking your browser|Enable JavaScript and cookies|'
+    r'captcha_result', re.I)
+_temp_email_failed_domains = {}
+
+
+def _extract_email_code(message):
+    # mail providers often return HTML with tags/entities between label and code
+    text = unescape(re.sub(r'<[^>]+>', ' ', str(message)))
+    text = re.sub(r'\s+', ' ', text)
+    m = re_email_code.search(text) or re_loose_email_code.search(text)
+    return m[1] if m else None
 
 re_snapmail_domains = re.compile(r'emailDomainList.*?(\[.*?\])')
 re_mailcx_js_path = re.compile(r'/_next/static/chunks/\d+-[\da-f]{16}.js')
@@ -165,9 +182,16 @@ class Session(requests.Session):
     def warm_up(self, path):
         # load the registration page first so cookies/CSRF/session are present
         try:
-            self.get(path, timeout=20)
+            return self.get(path, timeout=20)
         except Exception:
-            pass
+            return None
+
+    def ensure_registration_page(self, path):
+        page = self.warm_up(path)
+        if page is None:
+            return
+        if page.status_code in (403, 429, 503) or re_warmup_blocked.search(page.text):
+            raise Exception(f'注册页被拦截: {page.status_code}')
 
     def close(self):
         super().close()
@@ -358,7 +382,7 @@ class V2BoardSession(_ROSession):
         self.__set_auth(email, res)
 
     def send_email_code(self, email):
-        self.warm_up('/register')
+        self.ensure_registration_page('/register')
         res = self.post('api/v1/passport/comm/sendEmailVerify', {
             'email': email
         }, headers=self.ajax_headers('/register'), timeout=60).json()
@@ -477,7 +501,7 @@ class SSPanelSession(_ROSession):
         self.email = email
 
     def send_email_code(self, email):
-        self.warm_up(f'/{self.auth_path}/register')
+        self.ensure_registration_page(f'/{self.auth_path}/register')
         res = self.post(f'{self.auth_path}/send', {
             'email': email
         }, headers=self.ajax_headers(f'/{self.auth_path}/register'), timeout=60).json()
@@ -691,7 +715,7 @@ class HkspeedupSession(_ROSession):
         self.email = email
 
     def send_email_code(self, email):
-        self.warm_up('/register')
+        self.ensure_registration_page('/register')
         res = self.post('user/sendAuthCode', json={
             'email': email
         }, headers=self.ajax_headers('/register'), timeout=60).json()
@@ -1038,7 +1062,6 @@ class TempEmail:
         self.__lock = RLock()
         self.__queues: list[tuple[str, Queue, float]] = []
         self.__banned = set(banned_domains or [])
-        self.__failed_domains = set()
 
     @property
     @cached
@@ -1046,15 +1069,21 @@ class TempEmail:
         id = rand_id()
         domain_len_limit = 31 - len(id)
         domain_map = temp_email_domain_to_session_type()
+        now = time()
+        for d, t in list(_temp_email_failed_domains.items()):
+            if now - t > 600:
+                del _temp_email_failed_domains[d]
+        domains = [
+            d for d in domain_map
+            if len(d) <= domain_len_limit and d not in self.__banned and d not in _temp_email_failed_domains
+        ]
+        if not domains:
+            # every domain was banned/failed; retry with a fresh round instead of giving up
+            domains = [d for d in domain_map if len(d) <= domain_len_limit]
         last_err = None
-        for _ in range(8):
-            domains = [
-                d for d in domain_map
-                if len(d) <= domain_len_limit and d not in self.__banned and d not in self.__failed_domains
-            ]
-            if not domains:
-                break
+        for _ in range(min(8, len(domains))):
             domain = choice(domains)
+            domains.remove(domain)
             address = f'{id}@{domain}'
             try:
                 session = domain_map[domain]()
@@ -1062,7 +1091,7 @@ class TempEmail:
             except Exception as e:
                 last_err = e
                 print(f'TempEmail.email: {domain} 创建失败: {e}')
-                self.__failed_domains.add(domain)
+                _temp_email_failed_domains[domain] = now
                 sleep(1)
                 continue
             self.__session = session
@@ -1092,9 +1121,12 @@ class TempEmail:
                 for item in self.__queues:
                     keyword, queue, end_time = item
                     for message in messages:
-                        if keyword in message:
-                            m = re_email_code.search(message)
-                            queue.put(m[1] if m else m)
+                        # some sites omit their name in the email subject/body; fall back
+                        # to generic verification-code wording before ignoring the message
+                        if keyword and keyword not in message and not re_generic_email_subject.search(message):
+                            continue
+                        if (_code := _extract_email_code(message)):
+                            queue.put(_code)
                             break
                     else:
                         if time() > end_time:

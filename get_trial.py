@@ -65,7 +65,8 @@ def _register(session: PanelSession, email, *args, **kwargs):
 re_email_domain_banned = re.compile(
     r'禁|黑|不支持|不允许|屏蔽|banned|blocked|disposable|not support|reject', re.I)
 re_email_code_blocked = re.compile(
-    r'post请求|验证码没有发出|验证码有误|频繁|刷新页面|稍后再试|too many|rate limit|captcha|429|403|502|503', re.I)
+    r'post请求|验证码没有发出|验证码有误|频繁|刷新页面|稍后再试|注册页被拦截|'
+    r'too many|rate limit|captcha|429|403|502|503', re.I)
 
 
 def _get_email_and_email_code(kwargs, session: PanelSession, opt: dict, cache: dict[str, list[str]]):
@@ -84,21 +85,25 @@ def _get_email_and_email_code(kwargs, session: PanelSession, opt: dict, cache: d
         except Exception as e:
             msg = str(e)
             if re_email_domain_banned.search(msg):
-                cache['banned_domains'].append(email.split('@')[1])
+                if email.split('@')[1] not in cache['banned_domains']:
+                    cache['banned_domains'].append(email.split('@')[1])
                 continue
             last_err = f'发送邮箱验证码失败({email}): {e}'
-            if re_email_code_blocked.search(msg) and blocked_retries < 3:
+            if re_email_code_blocked.search(msg) and blocked_retries < 4:
                 blocked_retries += 1
-                sleep(1)
+                session.reset()
+                sleep(1 + blocked_retries)
                 continue
             raise Exception(last_err)
-        email_code = tm.get_email_code(g0(cache, 'name'))
+        keyword = g0(cache, 'name')
+        email_code = tm.get_email_code(keyword)
+        if not email_code and keyword:
+            # retry once without site-name keyword in case the mail omitted it
+            email_code = tm.get_email_code('', timeout=20)
         if not email_code:
-            cache['banned_domains'].append(email.split('@')[1])
             last_err = f'获取邮箱验证码超时({email})'
             if blocked_retries < 3:
                 blocked_retries += 1
-                sleep(1)
                 continue
             raise Exception(last_err)
         kwargs['email_code'] = email_code
