@@ -40,6 +40,7 @@ re_warmup_blocked = re.compile(
     r'cf-browser-verification|Just a moment|Checking your browser|Enable JavaScript and cookies|'
     r'captcha_result', re.I)
 _temp_email_failed_domains = {}
+_temp_email_failed_providers = {}
 
 
 def _extract_email_code(message):
@@ -935,8 +936,15 @@ class Emailnator(TempEmailSession):
         return ['smartnator.com', 'femailtor.com', 'psnator.com', 'mydefipet.live', 'tmpnator.live']
 
     def set_email_address(self, address: str):
-        self.get()
-        if not (token := self.cookies.get('XSRF-TOKEN')):
+        token = None
+        for _ in range(3):
+            self.cookies.clear()
+            self.get()
+            token = self.cookies.get('XSRF-TOKEN')
+            if token:
+                break
+            sleep(1)
+        if not token:
             raise Exception(f'获取 {self.host} XSRF-TOKEN 失败')
         self.headers['x-xsrf-token'] = unquote_plus(token)
         r = self.post(json={'email': address})
@@ -1073,12 +1081,18 @@ class TempEmail:
         for d, t in list(_temp_email_failed_domains.items()):
             if now - t > 600:
                 del _temp_email_failed_domains[d]
+        for p, t in list(_temp_email_failed_providers.items()):
+            if now - t > 600:
+                del _temp_email_failed_providers[p]
         domains = [
-            d for d in domain_map
-            if len(d) <= domain_len_limit and d not in self.__banned and d not in _temp_email_failed_domains
+            d for d, cls in domain_map.items()
+            if (len(d) <= domain_len_limit and d not in self.__banned
+                and d not in _temp_email_failed_domains and cls.__name__ not in _temp_email_failed_providers)
         ]
         if not domains:
             # every domain was banned/failed; retry with a fresh round instead of giving up
+            domains = [d for d in domain_map if len(d) <= domain_len_limit and d not in self.__banned]
+        if not domains:
             domains = [d for d in domain_map if len(d) <= domain_len_limit]
         last_err = None
         for _ in range(min(8, len(domains))):
@@ -1092,6 +1106,7 @@ class TempEmail:
                 last_err = e
                 print(f'TempEmail.email: {domain} 创建失败: {e}')
                 _temp_email_failed_domains[domain] = now
+                _temp_email_failed_providers[domain_map[domain].__name__] = now
                 sleep(1)
                 continue
             self.__session = session
