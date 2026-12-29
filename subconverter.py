@@ -223,15 +223,17 @@ def get(url: str, suffix=None):
 
 
 def _parse_node_groups(y: YAML, clash, exclude: re.Pattern = None):
-    cfg = y.load(clash)
+    cfg = y.load(clash) or {}
     g_to_p = _group_to_provider_map()
-    name_to_node_map = {p['name']: p for p in cfg['proxies'] if not (exclude and exclude.search(p['name']))}
+    proxies_list = cfg.get('proxies') or []
+    name_to_node_map = {p['name']: p for p in proxies_list if p and p.get('name') and not (exclude and exclude.search(p['name']))}
     provider_map = {}
-    for g in cfg['proxy-groups']:
-        name, proxies = g['name'], g['proxies']
+    for g in cfg.get('proxy-groups') or []:
+        name, proxies = g['name'], g.get('proxies') or []
         if (
             name in g_to_p
             and g_to_p[name] not in provider_map
+            and proxies
             and proxies[0] != 'DIRECT'
         ):
             proxies = [p for p in proxies if not (exclude and exclude.search(p))]
@@ -243,12 +245,13 @@ def _parse_node_groups(y: YAML, clash, exclude: re.Pattern = None):
 def _read_and_merge_providers(y: YAML, providers_dirs, exclude: re.Pattern = None):
     name_to_node_map = {}
     provider_map = defaultdict(list)
-    for providers_dir in providers_dirs:
+    for providers_dir in providers_dirs or ():
         for path in list_file_paths(providers_dir):
             name = os.path.splitext(os.path.basename(path))[0]
             if not name.startswith('p_'):
-                proxies = read(path, reader=y.load)['proxies']
-                kvs = [(p['name'], p) for p in proxies if not (exclude and exclude.search(p['name']))]
+                data = read(path, reader=y.load) or {}
+                proxies = data.get('proxies') or []
+                kvs = [(p['name'], p) for p in proxies if p and p.get('name') and not (exclude and exclude.search(p['name']))]
                 if kvs:
                     name_to_node_map |= kvs
                     provider_map[name] += (k for k, _ in kvs)
@@ -388,6 +391,14 @@ def _to_proxies(cfg, provider_map):
 
 def gen_base64_and_clash_config(base64_path, clash_path, providers_dir, base64=None, base64_paths=None, clash=None, providers_dirs=None, exclude=None):
     y = _yaml()
+    providers_dirs = list(providers_dirs) if providers_dirs is not None else []
+    if not clash and not providers_dirs:
+        # no clash data to parse; never clear existing outputs (e.g. empty/failed subscription response)
+        if base64:
+            return _gen_base64_config(base64_path, None, base64)
+        if os.path.exists(base64_path):
+            return len([line for line in read(base64_path, True).splitlines() if line.strip() and b'://' in line])
+        return 0
     split_result = _split_and_write_providers(
         y, providers_dir, clash, providers_dirs, re.compile(exclude, re.I) if exclude else None)
     provider_map, to_real_providers, real_providers, name_to_node_map = split_result
@@ -417,31 +428,71 @@ def _gen_clash_config(y, clash_path, providers_dir, name_to_node_map, provider_m
     write(f'{prefix}_pp{ext}', lambda f: y.dump(cfg, f))
 
 
+_URI_PREFIXES = (b'vmess://', b'vless://', b'trojan://', b'ss://', b'ssr://',
+                 b'hysteria', b'tuic://', b'hy2://')
+
+
+def _extract_uri_lines(content: bytes):
+    if not content:
+        return []
+    if isinstance(content, str):
+        content = content.encode()
+    s = content.strip()
+    if re_non_empty_base64.fullmatch(s):
+        try:
+            decoded = b64decode(s)
+        except Exception:
+            return []
+        return [line.strip() for line in decoded.splitlines() if line.strip()]
+    # raw uri list (possibly mixed with whitespace/labels)
+    return [line.strip() for line in content.splitlines()
+            if line.strip().lower().startswith(_URI_PREFIXES)]
+
+
+def _node_name(line: bytes):
+    try:
+        return get_name(line)
+    except Exception:
+        return None
+
+
+def _filter_uri_lines(lines, name_to_node_map, allow_fuzzy=False):
+    if name_to_node_map is None:
+        return lines
+    exact = [line for line in lines if _node_name(line) in name_to_node_map]
+    if exact and (not allow_fuzzy or len(exact) * 2 >= len(lines)):
+        return exact
+    if not allow_fuzzy:
+        return exact
+    # single-source subconverter/clash and mixed output sometimes rename nodes
+    # differently; fall back to fuzzy name matching before discarding all lines
+    keys = [str(k).casefold() for k in name_to_node_map]
+    fuzzy = []
+    for line in lines:
+        name = _node_name(line)
+        if not name:
+            continue
+        n = str(name).casefold()
+        if any(n in k or k in n for k in keys):
+            fuzzy.append(line)
+    return fuzzy or lines
+
+
 def _gen_base64_config(base64_path, name_to_node_map, base64=None, base64_paths=None):
     if base64_paths:
         base64s = (read(path, True) for path in base64_paths)
+        allow_fuzzy = False
     else:
         base64s = [base64]
+        allow_fuzzy = True
     lines = []
-    for base64 in base64s:
-        if not base64:
-            continue
-        if not re_non_empty_base64.fullmatch(base64.strip()):
-            # maybe it's a raw uri list
-            if b'://' in base64:
-                for line in base64.splitlines():
-                    line = line.strip()
-                    if line and get_name(line) in name_to_node_map:
-                        lines.append(line)
-                continue
-            raise Exception('_gen_base64_config: no base64')
-        for line in b64decode(base64).splitlines():
-            if get_name(line) in name_to_node_map:
-                lines.append(line)
+    for content in base64s:
+        uri_lines = _extract_uri_lines(content)
+        if uri_lines:
+            lines.extend(_filter_uri_lines(uri_lines, name_to_node_map, allow_fuzzy))
     if lines:
         write(base64_path, b64encode(b'\n'.join(lines) + b'\n'))
-    else:
-        # no usable base64 content; keep existing file if any, else write empty placeholder
-        if not os.path.exists(base64_path):
-            write(base64_path, b'')
+    elif not os.path.exists(base64_path):
+        # keep existing file if no usable content; otherwise write empty placeholder
+        write(base64_path, b'')
     return len(lines)
