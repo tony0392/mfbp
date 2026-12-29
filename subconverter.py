@@ -222,11 +222,24 @@ def get(url: str, suffix=None):
         return info, base64, clash, base64_url, direct_url
 
 
+def _is_real_proxy(p):
+    # subconverter emits placeholder entries with server 0.0.0.0:0 when a
+    # subscription is exhausted/expired; never treat those as usable nodes
+    if not isinstance(p, dict) or not p.get('name'):
+        return False
+    if p.get('server') in ('0.0.0.0', '::', None):
+        return False
+    if str(p.get('port', '')) in ('0', '', 'None'):
+        return False
+    return True
+
+
 def _parse_node_groups(y: YAML, clash, exclude: re.Pattern = None):
     cfg = y.load(clash) or {}
     g_to_p = _group_to_provider_map()
     proxies_list = cfg.get('proxies') or []
-    name_to_node_map = {p['name']: p for p in proxies_list if p and p.get('name') and not (exclude and exclude.search(p['name']))}
+    name_to_node_map = {p['name']: p for p in proxies_list
+                        if _is_real_proxy(p) and not (exclude and exclude.search(p['name']))}
     provider_map = {}
     for g in cfg.get('proxy-groups') or []:
         name, proxies = g['name'], g.get('proxies') or []
@@ -236,7 +249,7 @@ def _parse_node_groups(y: YAML, clash, exclude: re.Pattern = None):
             and proxies
             and proxies[0] != 'DIRECT'
         ):
-            proxies = [p for p in proxies if not (exclude and exclude.search(p))]
+            proxies = [p for p in proxies if p in ('DIRECT', 'REJECT') or p in name_to_node_map]
             if proxies:
                 provider_map[g_to_p[name]] = proxies
     return name_to_node_map, provider_map
@@ -251,7 +264,8 @@ def _read_and_merge_providers(y: YAML, providers_dirs, exclude: re.Pattern = Non
             if not name.startswith('p_'):
                 data = read(path, reader=y.load) or {}
                 proxies = data.get('proxies') or []
-                kvs = [(p['name'], p) for p in proxies if p and p.get('name') and not (exclude and exclude.search(p['name']))]
+                kvs = [(p['name'], p) for p in proxies
+                       if _is_real_proxy(p) and not (exclude and exclude.search(p['name']))]
                 if kvs:
                     name_to_node_map |= kvs
                     provider_map[name] += (k for k, _ in kvs)
@@ -402,7 +416,7 @@ def gen_base64_and_clash_config(base64_path, clash_path, providers_dir, base64=N
     split_result = _split_and_write_providers(
         y, providers_dir, clash, providers_dirs, re.compile(exclude, re.I) if exclude else None)
     provider_map, to_real_providers, real_providers, name_to_node_map = split_result
-    base64_node_n = _gen_base64_config(base64_path, name_to_node_map, base64, base64_paths)
+    base64_node_n = _gen_base64_config(base64_path, name_to_node_map, base64, base64_paths, clear_if_empty=True)
     _gen_clash_config(y, clash_path, providers_dir, name_to_node_map, provider_map, to_real_providers, real_providers)
     if base64_node_n != len(name_to_node_map):
         print(f'base64 ({base64_node_n}) 与 clash {len(name_to_node_map)} 节点数量不一致')
@@ -478,7 +492,7 @@ def _filter_uri_lines(lines, name_to_node_map, allow_fuzzy=False):
     return fuzzy or lines
 
 
-def _gen_base64_config(base64_path, name_to_node_map, base64=None, base64_paths=None):
+def _gen_base64_config(base64_path, name_to_node_map, base64=None, base64_paths=None, clear_if_empty=False):
     if base64_paths:
         base64s = (read(path, True) for path in base64_paths)
         allow_fuzzy = False
@@ -492,7 +506,7 @@ def _gen_base64_config(base64_path, name_to_node_map, base64=None, base64_paths=
             lines.extend(_filter_uri_lines(uri_lines, name_to_node_map, allow_fuzzy))
     if lines:
         write(base64_path, b64encode(b'\n'.join(lines) + b'\n'))
-    elif not os.path.exists(base64_path):
-        # keep existing file if no usable content; otherwise write empty placeholder
+    elif clear_if_empty or not os.path.exists(base64_path):
+        # fresh clash data says there are no usable nodes; drop stale base64 lines
         write(base64_path, b'')
     return len(lines)
